@@ -1,12 +1,7 @@
-use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
-use tokio::time::timeout;
+mod scanner;
 
-const MAX_CONCURRENT: usize = 50;
-const TIMEOUT_MS: u64 = 200;
+use std::net::IpAddr;
+use scanner::{PortScanner, MAX_CONCURRENT, TIMEOUT_MS};
 
 #[tokio::main]
 async fn main() {
@@ -29,8 +24,8 @@ async fn main() {
         }
     };
 
-    let ports: Vec<u16> = match parse_port_range(port_range) {
-        Ok(ports) => ports,
+    let (start_port, end_port) = match parse_port_range(port_range) {
+        Ok(range) => range,
         Err(e) => {
             eprintln!("错误: {}", e);
             std::process::exit(1);
@@ -41,32 +36,8 @@ async fn main() {
     println!("并发限制: {} 个连接，超时: {} 毫秒", MAX_CONCURRENT, TIMEOUT_MS);
     println!("--------------------------------");
 
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
-    let mut open_ports = Vec::new();
-    let mut tasks = Vec::new();
-
-    for port in ports {
-        let permit = semaphore.clone();
-        let task = tokio::spawn(async move {
-            let _permit = match permit.acquire().await {
-                Ok(p) => p,
-                Err(_) => return None,
-            };
-            
-            scan_port(ip, port).await.then_some(port)
-        });
-        tasks.push(task);
-    }
-
-    for task in tasks {
-        match task.await {
-            Ok(Some(port)) => open_ports.push(port),
-            Ok(None) => continue,
-            Err(e) => eprintln!("警告: 任务执行失败: {}", e),
-        }
-    }
-
-    open_ports.sort();
+    let scanner = PortScanner::new(ip, start_port, end_port);
+    let open_ports = scanner.scan().await;
 
     println!("--------------------------------");
     println!("扫描完成！");
@@ -81,20 +52,7 @@ async fn main() {
     }
 }
 
-async fn scan_port(ip: IpAddr, port: u16) -> bool {
-    match timeout(
-        Duration::from_millis(TIMEOUT_MS),
-        TcpStream::connect((ip, port)),
-    )
-    .await
-    {
-        Ok(Ok(_)) => true,
-        Ok(Err(_)) => false,
-        Err(_) => false,
-    }
-}
-
-fn parse_port_range(range: &str) -> Result<Vec<u16>, String> {
+fn parse_port_range(range: &str) -> Result<(u16, u16), String> {
     let parts: Vec<&str> = range.split('-').collect();
 
     if parts.len() != 2 {
@@ -111,5 +69,5 @@ fn parse_port_range(range: &str) -> Result<Vec<u16>, String> {
         _ => return Err(format!("无效的结束端口: '{}'", parts[1])),
     };
 
-    Ok((start..=end).collect())
+    Ok((start, end))
 }
