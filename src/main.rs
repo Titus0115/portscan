@@ -1,7 +1,12 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
+
+const MAX_CONCURRENT: usize = 50;
+const TIMEOUT_MS: u64 = 200;
 
 #[tokio::main]
 async fn main() {
@@ -33,52 +38,59 @@ async fn main() {
     };
 
     println!("正在扫描 {} 的端口 {}...", ip, port_range);
+    println!("并发限制: {} 个连接，超时: {} 毫秒", MAX_CONCURRENT, TIMEOUT_MS);
     println!("--------------------------------");
 
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
     let mut open_ports = Vec::new();
     let mut tasks = Vec::new();
 
     for port in ports {
+        let permit = semaphore.clone();
         let task = tokio::spawn(async move {
-            if scan_port(ip, port).await {
-                Some(port)
-            } else {
-                None
-            }
+            let _permit = match permit.acquire().await {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+            
+            scan_port(ip, port).await.then_some(port)
         });
         tasks.push(task);
     }
 
     for task in tasks {
-        if let Ok(Some(port)) = task.await {
-            open_ports.push(port);
+        match task.await {
+            Ok(Some(port)) => open_ports.push(port),
+            Ok(None) => continue,
+            Err(e) => eprintln!("警告: 任务执行失败: {}", e),
         }
     }
 
     open_ports.sort();
 
-    println!("扫描完成！");
     println!("--------------------------------");
+    println!("扫描完成！");
 
     if open_ports.is_empty() {
         println!("在指定范围内没有发现开放的端口");
     } else {
-        println!("开放的端口:");
+        println!("发现 {} 个开放端口:", open_ports.len());
         for port in open_ports {
-            println!("  {}", port);
+            println!("  端口 {}: 开放", port);
         }
     }
 }
 
 async fn scan_port(ip: IpAddr, port: u16) -> bool {
     match timeout(
-        Duration::from_millis(500),
+        Duration::from_millis(TIMEOUT_MS),
         TcpStream::connect((ip, port)),
     )
     .await
     {
         Ok(Ok(_)) => true,
-        _ => false,
+        Ok(Err(_)) => false,
+        Err(_) => false,
     }
 }
 
